@@ -35,7 +35,7 @@ PALETTE = {'bg': '#121314', 'panel': '#161718', 'surface': '#1c1d1f', 'raised': 
            # Herdr's own divider and selected-row colors, so the tab reads as part of Herdr.
            'divider': '#33363a', 'selection': '#2a2b2c'}
 MODES = {'single': 'Один вариант', 'multiple': 'Несколько вариантов', 'text': 'Свободный ответ'}
-SUBMITTED = 'Все ответы отправлены. Нажмите «К агенту» и напишите агенту «Готово».'
+SUBMITTED = 'Все ответы отправлены. Перейдите во вкладку агента и напишите «Готово».'
 ALL_CONFIRMED = 'Все ответы подтверждены. Нажмите «Отправить все ответы» или Enter на этой кнопке.'
 AGENT_NOTIFIED = 'Отправлено, агент получил «Готово» и путь к новому файлу: {path}'
 WAITING = 'Агент готовит следующий раунд. Прошлые вопросы и их чаты доступны в списке.'
@@ -522,7 +522,6 @@ class GrillApp(App):
         with Horizontal(id='header'):
             yield Static('Grill', id='heading')
             yield Static('', id='progress')
-            yield Button('К агенту', id='return', compact=True)
             yield Button('Отправить все ответы', id='submit', variant='success', compact=True)
         with Horizontal(id='body'):
             with Vertical(id='questions'):
@@ -790,7 +789,6 @@ class GrillApp(App):
         # With no open round the button still sends the owner's reopen requests alone.
         submit.label = 'Отправить все ответы' if current or not reopen else 'Отправить пересмотр'
         submit.disabled = finished or not (current or reopen)
-        self.query_one('#return', Button).variant = 'success' if current is None else 'default'
         self.refresh_bar()
         if self.qid is None:
             return
@@ -1153,30 +1151,21 @@ class GrillApp(App):
         try:
             if ident == 'confirm':
                 await self.action_confirm()
-            elif ident == 'return':
-                await self.flush()
-                from grill_herdr import return_to_agent
-                await asyncio.to_thread(return_to_agent, self.session)
             elif ident == 'submit':
                 await self.flush()
                 result = await self.api('/api/submit', {})
-                self.submit_notice = await self.notify_agent(result['file'])
-                # Sent answers become history; the center waits for the agent's next round.
+                # Render the waiting state before waking the agent. A fast next round may
+                # arrive while hc send is still waiting for its delivery acknowledgement.
                 self.qid = None
                 await self.tick()
                 self.load_question()
                 self.apply_layout()
+                if self.qid is None:
+                    self.query_one('#question-list', QuestionList).focus()
+                self.submit_notice = await self.notify_agent(result['file'])
                 self.status(self.submit_notice)
                 self.notify(self.submit_notice, timeout=30,
                             title='Ответы отправлены' if result['round_id'] else 'Пересмотр отправлен')
-                self.query_one('#return', Button).focus()
-                if (self.session / 'herdr.json').exists():
-                    # The agent is already working: go there.
-                    try:
-                        from grill_herdr import return_to_agent
-                        await asyncio.to_thread(return_to_agent, self.session)
-                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                        self.status(f'{self.submit_notice} Не удалось переключиться на агента: {exc}', error=True)
             elif ident == 'reopen':
                 self.reopen_editing = True
                 self.refresh_controls()

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import secrets
+import select
 from pathlib import Path
 import shlex
 import shutil
@@ -76,18 +77,131 @@ def hc_terminal(address, env):
     return info if info.get('state') == 'live' else None
 
 
-def window(args, env):
-    """Change what the Herdr window shows. Only the machine with the window has herdr-app;
-    on a remote machine the tab still appears, unnamed and unfocused."""
-    binary = shutil.which('herdr-app', path=env.get('PATH'))
-    if not binary:
-        return False
-    result = subprocess.run([binary, *args], env=env, capture_output=True, text=True, timeout=15)
-    return result.returncode == 0 and '"error"' not in result.stdout
+def hc_rpc(method, params, env):
+    """The document API has no CLI verb. Use hc's supported JSON-RPC transport."""
+    binary = env.get('GRILL_HC') or shutil.which('hc', path=env.get('PATH'))
+    require(binary, 'hc (herdr-core) is not installed')
+    with subprocess.Popen([binary, 'connect'], env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+        try:
+            proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}) + '\n')
+            proc.stdin.flush()
+            require(select.select([proc.stdout], [], [], 15)[0], 'core document request timed out')
+            reply = json.loads(proc.stdout.readline())
+            if 'error' in reply:
+                error = reply['error']
+                raise ValueError(f'{method}: {error.get("data", {}).get("kind", "error")}: {error.get("message")}')
+            return reply['result']
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
-def show_tab(space, tab, env):
-    return window(['do', 'space.select', '--id', space], env) and window(['do', 'tab.select', '--id', tab], env)
+def hc_name_tab(owner, env):
+    """Register/name our tab in the execution core's shared layout, never a client's view.
+
+    CAS preserves concurrent client edits. All IDs here are core-local; the app
+    adds its own connection prefix when it reads this machine's document.
+    """
+    result = {'tab_registered': False, 'named': False, 'layout_error': None}
+    try:
+        for _ in range(8):
+            record = hc_rpc('doc.get', {'name': 'herdr-app'}, env)
+            doc = record['value']
+            require(isinstance(doc, dict) and isinstance(doc.get('spaces'), list),
+                    'The core has no herdr-app layout document yet')
+            spaces = [s for s in doc['spaces'] if s.get('id') == owner['workspace']]
+            require(len(spaces) == 1, 'Agent space is missing or ambiguous in the shared layout')
+            space = spaces[0]
+            tabs = [t for s in doc['spaces'] for t in s.get('tabs', []) if t.get('id') == owner['tab']]
+            require(len(tabs) <= 1, 'Grill tab ID is ambiguous in the shared layout')
+            if tabs:
+                tab = tabs[0]
+                require(tab in space['tabs'], 'Grill tab moved to another space')
+                def terminals(node):
+                    found = [node['content']['terminal']] if 'terminal' in node.get('content', {}) else []
+                    return found + [t for c in node.get('children', []) for t in terminals(c)]
+                require(owner['terminal'] in terminals(tab['root']), 'Grill tab contains a different terminal')
+                result['tab_registered'] = True
+                if tab.get('name') == 'Grill':
+                    result['named'] = True
+                    return result
+                tab['name'] = 'Grill'
+            else:
+                space.setdefault('tabs', []).append({
+                    'id': owner['tab'], 'name': 'Grill',
+                    'root': {'id': owner['tab'], 'type': 'row', 'children': [
+                        {'id': 'p' + secrets.token_hex(16), 'type': 'block',
+                         'content': {'terminal': owner['terminal']}}]}})
+            try:
+                hc_rpc('doc.set', {'name': 'herdr-app', 'version': record['version'], 'value': doc}, env)
+                # Reread to confirm and to retry if a concurrent client changed the name.
+            except ValueError as exc:
+                if ': conflict:' not in str(exc):
+                    raise
+        raise ValueError('Shared layout kept changing; retry open to register the Grill name')
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        result['layout_error'] = str(exc)
+    return result
+
+
+def hc_forget_tab(owner, env):
+    """Remove only our terminal's layout nodes; preserve anything the user added."""
+    def prune(node):
+        if node.get('content', {}).get('terminal') == owner['terminal']:
+            require(not node.get('floating'), 'Grill pane has floating user content; leaving its layout intact')
+            return None, True
+        changed = False
+        if 'children' in node:
+            children = []
+            for child in node['children']:
+                kept, removed = prune(child)
+                changed |= removed
+                if kept is not None:
+                    children.append(kept)
+            node['children'] = children
+            if changed and not children and not node.get('floating'):
+                return None, True
+        return node, changed
+    try:
+        for _ in range(8):
+            record = hc_rpc('doc.get', {'name': 'herdr-app'}, env)
+            doc = record['value']
+            if doc is None:
+                return None
+            spaces = [s for s in doc['spaces'] if s.get('id') == owner['workspace']]
+            require(len(spaces) <= 1, 'Agent space is ambiguous in the shared layout')
+            if not spaces:
+                return None
+            tabs = spaces[0]['tabs']
+            matches = [t for t in tabs if t.get('id') == owner.get('tab')]
+            require(len(matches) <= 1, 'Grill tab ID is ambiguous in the shared layout')
+            if not matches:
+                return None
+            tab = matches[0]
+            root, changed = prune(tab['root'])
+            if not changed:
+                return None
+            if root is None:
+                if tab.get('floating'):
+                    tab['root'] = {'id': tab['root'].get('id', owner['tab']), 'type': 'row', 'children': []}
+                else:
+                    tabs.remove(tab)
+            else:
+                tab['root'] = root
+            try:
+                hc_rpc('doc.set', {'name': 'herdr-app', 'version': record['version'], 'value': doc}, env)
+                return None
+            except ValueError as exc:
+                if ': conflict:' not in str(exc):
+                    raise
+        raise ValueError('Shared layout kept changing; Grill terminal stopped but layout cleanup needs retry')
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return str(exc)
 
 
 def hc_context():
@@ -156,13 +270,6 @@ def hc_start(owner, env, session, cwd):
     deadline = time.monotonic() + TUI_START
     while time.monotonic() < deadline:
         if tui_alive(session):
-            # The window adopts the terminal shortly after it starts; only then can it be named.
-            for _ in range(20):
-                if window(['do', 'tab.rename', '--id', owner['tab'], '--name', 'Grill'], env):
-                    break
-                if not shutil.which('herdr-app', path=env.get('PATH')):
-                    break
-                time.sleep(.25)
             return
         if not hc_terminal(owner['terminal'], env):
             raise ValueError(f'Grill TUI exited at start; inspect `hc read {owner["terminal"]}`')
@@ -191,13 +298,16 @@ def hc_open(args, session, caller):
             # The owner closed the tab: its finished terminal is no longer needed.
             with contextlib.suppress(ValueError):
                 hc(['rm', owner['terminal']], env)
+            cleanup_error = hc_forget_tab(owner, env)
+            require(not cleanup_error, cleanup_error or '')
         hc_start(owner, env, session, read(session / 'state.json')['cwd'])
-    focused = show_tab(owner['workspace'], owner['tab'], env) if args.focus else False
+    layout = hc_name_tab(owner, env)
     registry = DATA / 'active' / (registry_key(owner) + '.json')
     write(registry, {'session': str(session)})
     print(json.dumps({'tab': owner['tab'], 'terminal': owner['terminal'], 'workspace': owner['workspace'],
                       'host': owner['host'], 'session': str(session), 'reused': reused,
-                      'focused': focused}, ensure_ascii=False))
+                      'tui_started': tui_alive(session), 'focused': False,
+                      **layout}, ensure_ascii=False))
 
 
 def hc_close(owner, session):
@@ -209,6 +319,7 @@ def hc_close(owner, session):
     elif owner.get('terminal'):
         with contextlib.suppress(ValueError):
             hc(['rm', owner['terminal']], env)
+    return hc_forget_tab(owner, env)
 
 
 def hc_agent(owner):
@@ -402,8 +513,6 @@ def open_tab(args):
                             'Grill tab contains another foreground process; refusing to type into it')
                     fcntl.flock(tui_lock, fcntl.LOCK_UN)
                     run_tui(owner, env, session)
-            if args.focus:
-                herdr(['tab', 'focus', owner['tab']], env)
             print(json.dumps({'tab': owner['tab'], 'reused': True}))
             return
         state = read(session / 'state.json')
@@ -414,8 +523,6 @@ def open_tab(args):
         write(path, owner)
         try:
             run_tui(owner, env, session)
-            if args.focus:
-                herdr(['tab', 'focus', owner['tab']], env)
         except Exception:
             # This tab was just created by us and contains only our command.
             herdr(['tab', 'close', owner['tab']], env)
@@ -435,10 +542,15 @@ def finish(args):
     with locked(session):
         owner = read(session / 'herdr.json')
         if owner.get('finished'):
-            print(json.dumps({'finished': True, 'already_finished': True}))
+            if is_hc(owner) and owner.get('layout_error'):
+                owner['layout_error'] = hc_forget_tab(owner, hc_env(owner))
+                write(session / 'herdr.json', owner)
+            print(json.dumps({'finished': True, 'already_finished': True,
+                              'layout_error': owner.get('layout_error')}))
             return
+        layout_error = None
         if is_hc(owner):
-            hc_close(owner, session)
+            layout_error = hc_close(owner, session)
         elif tab_present(owner, env := owner_env(owner, session)):
             owned_pane(owner, env)
             info = herdr(['pane', 'process-info', '--pane', owner['pane']], env)['process_info']
@@ -454,11 +566,14 @@ def finish(args):
             with offline(session) as store:
                 store.finish()
         owner['finished'] = True
+        if is_hc(owner):
+            owner['layout_error'] = layout_error
         write(session / 'herdr.json', owner)
         registry = DATA / 'active' / (registry_key(owner) + '.json')
         if registry.exists() and read(registry).get('session') == str(session):
             registry.unlink()
-        print(json.dumps({'finished': True, 'result_file': status['result_file']}, ensure_ascii=False))
+        print(json.dumps({'finished': True, 'result_file': status['result_file'],
+                          'layout_error': layout_error}, ensure_ascii=False))
 
 
 def agent_pane(session):
@@ -470,17 +585,6 @@ def agent_pane(session):
     require(pane['terminal_id'] == owner['parent_terminal'], 'Original agent terminal is gone')
     return pane, env
 
-
-def return_to_agent(session):
-    owner = read(Path(session) / 'herdr.json')
-    if is_hc(owner):
-        info, env = hc_agent(owner)
-        labels = info.get('labels', {})
-        require(show_tab(labels.get('herdr.space', owner['workspace']), labels.get('herdr.tab', owner['parent_tab']), env),
-                'switch tabs in the Herdr window by hand: herdr-app is not on this machine')
-        return
-    pane, env = agent_pane(session)
-    herdr(['tab', 'focus', pane['tab_id']], env)
 
 
 def submit_notice(session):
@@ -567,7 +671,7 @@ def reopen(args):
     entry = DATA / 'active' / (registry_key(caller) + '.json')
     require(entry.exists(), 'No Grill round registered in this workspace')
     args.session = read(entry)['session']
-    args.focus = True
+    args.focus = False
     open_tab(args)
 
 
@@ -578,7 +682,7 @@ def main():
         p = subs.add_parser(name)
         p.add_argument('--session', required=True)
         if name == 'open':
-            p.add_argument('--focus', action='store_true')
+            p.add_argument('--focus', action='store_true', help='Deprecated compatibility flag; never switches tabs')
         if name == 'wait':
             p.add_argument('--timeout', type=float, default=45)
         p.set_defaults(func=fn)

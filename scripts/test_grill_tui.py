@@ -205,9 +205,8 @@ class UITests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(app.query_one('#discussion').display)
             self.assertIn('Агент готовит', str(app.query_one('#waiting').render()))
             self.assertTrue(app.query_one('#submit').disabled)
-            back = app.query_one('#return', Button)
-            self.assertIs(app.focused, back)
-            self.assertEqual(back.variant, 'success')
+            self.assertIs(app.focused, app.query_one('#question-list'))
+            self.assertFalse(app.query('#return'))
             self.assertTrue(any('Готово' in str(n.message) for n in app._notifications))
 
     async def test_f4_appends_and_f6_moves_to_chat_without_touching_answer(self):
@@ -325,18 +324,17 @@ class UITests(unittest.IsolatedAsyncioTestCase):
                                  (ValueError('Original agent terminal is gone'), 'Не удалось написать агенту')):
             self.store.state['submitted_rounds'] = []
             app = GrillApp(self.fixture.root, self.api)
-            with patch.object(grill_herdr, 'notify_agent', side_effect=effect) as notify, \
-                 patch.object(grill_herdr, 'return_to_agent') as back:
+            with patch.object(grill_herdr, 'notify_agent', side_effect=effect) as notify:
                 async with app.run_test(size=(150, 45)) as pilot:
                     await pilot.pause()
                     await pilot.click('#submit')
                     await pilot.pause()
                     notify.assert_called_once_with(self.fixture.root.resolve())
-                    back.assert_called_once_with(self.fixture.root.resolve())
+                    self.assertFalse(app.query('#return'))
                     self.assertIn(expected, app.submit_notice)
                     if effect is None:
                         self.assertIn(g.read(self.fixture.root/'status.json')['result_file'], app.submit_notice)
-                    self.assertIs(app.focused, app.query_one('#return', Button))
+                    self.assertIs(app.focused, app.query_one('#question-list'))
 
     async def test_phone_width_bar_answers_the_round_by_taps(self):
         app = GrillApp(self.fixture.root, self.api)
@@ -480,6 +478,47 @@ class UITests(unittest.IsolatedAsyncioTestCase):
             await pilot.pause()
             self.assertEqual(app.query_one('#answer', TextArea).text, 'С оговоркой\n\nЧерновик Q1')
             self.assertEqual(self.store.state['submitted_rounds'], [])
+
+    async def test_next_round_arriving_during_notice_keeps_its_answer_focus(self):
+        test_grill_ui.answer_all(self.store)
+        app = GrillApp(self.fixture.root, self.api)
+        async def deliver(path):
+            doc = test_grill_ui.next_round()
+            doc['questions'] = [dict(doc['questions'][0], mode='single',
+                                     options=[{'id': 'yes', 'label': 'Yes'}], recommended=['yes'])]
+            self.store.add_round(doc)
+            await app.tick()
+            return 'Notice delivered'
+        with patch.object(app, 'notify_agent', side_effect=deliver):
+            async with app.run_test(size=(150, 45)) as pilot:
+                await pilot.pause()
+                await pilot.click('#submit')
+                await pilot.pause()
+                self.assertEqual(app.qid, 'Q4')
+                self.assertIs(app.focused, app.query_one('#choices'))
+                await pilot.press('enter', 'enter')
+                await pilot.pause()
+                self.assertTrue(self.store.state['answers']['Q4']['confirmed'])
+
+    async def test_choice_round_after_submit_accepts_enter_without_refocusing(self):
+        test_grill_ui.answer_all(self.store)
+        app = GrillApp(self.fixture.root, self.api)
+        async with app.run_test(size=(150, 45)) as pilot:
+            await pilot.pause()
+            await pilot.click('#submit')
+            await pilot.pause()
+            self.assertIsNone(app.qid)
+            doc = test_grill_ui.next_round()
+            doc['questions'] = [dict(doc['questions'][0], mode='single',
+                                     options=[{'id': 'yes', 'label': 'Yes'}], recommended=['yes'])]
+            self.store.add_round(doc)
+            await app.tick()
+            await pilot.pause()
+            self.assertIs(app.focused, app.query_one('#choices'))
+            await pilot.press('enter', 'enter')
+            await pilot.pause()
+            self.assertEqual(self.store.state['answers']['Q4']['selected'], ['yes'])
+            self.assertTrue(self.store.state['answers']['Q4']['confirmed'])
 
     async def test_next_round_joins_the_list_with_global_numbers(self):
         test_grill_ui.answer_all(self.store)

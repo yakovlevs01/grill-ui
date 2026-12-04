@@ -1,5 +1,6 @@
 """Guard against cross-host/session and modified-tab cleanup."""
 import contextlib
+import copy
 import fcntl
 import io
 import json
@@ -156,7 +157,9 @@ class HerdrAppTests(unittest.TestCase):
         self.tui = ['python', str(h.ROOT/'scripts/grill_tui.py'), '--session', str(self.session)]
         self.terminals = {'t7': {'state': 'live', 'created_ms': 100, 'pid': 1,
                                  'labels': {'herdr.space': 'sp1', 'herdr.tab': 'tb1'}}}
-        self.calls, self.shown = [], []
+        self.calls = []
+        self.document = {'spaces': [{'id': 'sp1', 'tabs': [], 'other': 'preserved'}]}
+        self.version = 1
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -178,13 +181,18 @@ class HerdrAppTests(unittest.TestCase):
             self.terminals.pop(args[1], None)
         return {}
 
-    def window(self, args, env):
-        self.shown.append(args[1:])
-        return True
+    def rpc(self, method, params, env):
+        if method == 'doc.get':
+            return {'value': copy.deepcopy(self.document), 'version': self.version}
+        self.assertEqual(method, 'doc.set')
+        self.assertEqual(params['version'], self.version)
+        self.document = copy.deepcopy(params['value'])
+        self.version += 1
+        return {'version': self.version}
 
     @contextlib.contextmanager
     def patched(self, tui=True):
-        with patch.object(h, 'hc', self.hc), patch.object(h, 'window', self.window), \
+        with patch.object(h, 'hc', self.hc), patch.object(h, 'hc_rpc', self.rpc), \
              patch.object(h, 'ensure_server'), patch.object(h, 'tui_alive', lambda s, seen=iter(tui if isinstance(tui, list) else [tui]): next(seen, True)), \
              patch.object(h, 'DATA', self.session/'data'), patch.object(h.time, 'sleep'), \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -222,8 +230,8 @@ class HerdrAppTests(unittest.TestCase):
         self.assertIn('herdr.tab=' + owner['tab'], run)
         self.assertEqual(run[run.index('--') + 1:], h.tui_command(self.session))
         self.assertEqual(owner['terminal'], 't20')
-        self.assertIn(['tab.rename', '--id', owner['tab'], '--name', 'Grill'], self.shown)
-        self.assertEqual(self.shown[-1], ['tab.select', '--id', owner['tab']])
+        self.assertEqual(self.document['spaces'][0]['tabs'][0]['name'], 'Grill')
+        self.assertEqual(self.document['spaces'][0]['other'], 'preserved')
         self.calls.clear()
         with self.patched():
             self.assertEqual(self.open(), owner)
@@ -272,9 +280,7 @@ class HerdrAppTests(unittest.TestCase):
         h.write(Path(newest), {'round_id': 'r1', 'answers': [], 'reopen': []})
         with self.patched():
             h.notify_agent(self.session)
-            h.return_to_agent(self.session)
         self.assertIn(['send', 't7', h.SUBMIT_NOTICE + '. Файл: ' + newest], self.calls)
-        self.assertEqual(self.shown, [['space.select', '--id', 'sp1'], ['tab.select', '--id', 'tb1']])
         # Another program now holds the address: no text is typed into it.
         self.terminals['t7']['created_ms'] = 200
         self.calls.clear()
@@ -288,6 +294,111 @@ class HerdrAppTests(unittest.TestCase):
             owner = self.open()
             h.hc_close(owner, self.session)
         self.assertEqual([c for c in self.calls if c[0] in ('kill', 'rm')], [['kill', 't20'], ['rm', 't20']])
+
+    def test_no_window_needed_even_with_legacy_focus_flag(self):
+        with self.patched() as out, patch.object(h.subprocess, 'run', side_effect=AssertionError('No window process')):
+            self.open(focus=True)
+            result = json.loads(out.getvalue())
+        self.assertTrue(result['tui_started'])
+        self.assertTrue(result['tab_registered'])
+        self.assertTrue(result['named'])
+        self.assertFalse(result['focused'])
+
+    def test_document_conflict_retries_without_losing_other_client_edits(self):
+        conflict = [True]
+        def rpc(method, params, env):
+            if method == 'doc.set' and conflict and conflict.pop():
+                self.document['spaces'][0]['other'] = 'concurrent client'
+                self.version += 1
+                raise ValueError('doc.set: conflict: changed')
+            return self.rpc(method, params, env)
+        with self.patched(), patch.object(h, 'hc_rpc', rpc):
+            self.open()
+        self.assertEqual(self.document['spaces'][0]['other'], 'concurrent client')
+        self.assertEqual(len(self.document['spaces'][0]['tabs']), 1)
+
+    def test_missing_layout_reports_partial_success_and_reopen_repairs_name(self):
+        self.document = None
+        with self.patched() as out:
+            first = self.open()
+            result = json.loads(out.getvalue())
+        self.assertTrue(result['tui_started'])
+        self.assertFalse(result['named'])
+        self.assertIn('no herdr-app layout', result['layout_error'])
+        self.document = {'spaces': [{'id': 'sp1', 'tabs': []}]}
+        self.calls.clear()
+        with self.patched() as out:
+            second = self.open()
+            self.assertTrue(json.loads(out.getvalue())['named'])
+        self.assertEqual(first['terminal'], second['terminal'])
+        self.assertFalse(any(c[0] == 'run' for c in self.calls))
+
+    def test_existing_foreign_tab_is_not_renamed(self):
+        with self.patched():
+            owner = self.open()
+        tab = self.document['spaces'][0]['tabs'][0]
+        tab['root']['children'][0]['content']['terminal'] = 't99'
+        tab['name'] = 'User tab'
+        with self.patched() as out:
+            self.open()
+            result = json.loads(out.getvalue())
+        self.assertIn('different terminal', result['layout_error'])
+        self.assertEqual(tab['name'], 'User tab')
+
+    def test_finish_removes_own_metadata_and_preserves_other_panes(self):
+        for foreign in (False, True):
+            with self.subTest(foreign=foreign), self.patched():
+                owner = self.open()
+                tab = self.document['spaces'][0]['tabs'][0]
+                if foreign:
+                    tab['root']['children'].append({'id': 'user', 'type': 'block', 'content': {'terminal': 't99'}})
+                self.assertIsNone(h.hc_close(owner, self.session))
+                tabs = self.document['spaces'][0]['tabs']
+                if foreign:
+                    self.assertEqual(tabs[0]['root']['children'],
+                                     [{'id': 'user', 'type': 'block', 'content': {'terminal': 't99'}}])
+                else:
+                    self.assertEqual(tabs, [])
+
+    def test_cleanup_conflict_does_not_drop_concurrent_user_pane(self):
+        with self.patched():
+            owner = self.open()
+        conflict = [True]
+        def rpc(method, params, env):
+            if method == 'doc.set' and conflict and conflict.pop():
+                self.document['spaces'][0]['tabs'][0]['root']['children'].append(
+                    {'id': 'user', 'type': 'block', 'content': {'mod': 'files'}})
+                self.version += 1
+                raise ValueError('doc.set: conflict: changed')
+            return self.rpc(method, params, env)
+        with self.patched(), patch.object(h, 'hc_rpc', rpc):
+            self.assertIsNone(h.hc_close(owner, self.session))
+        self.assertEqual(self.document['spaces'][0]['tabs'][0]['root']['children'],
+                         [{'id': 'user', 'type': 'block', 'content': {'mod': 'files'}}])
+
+    def test_finish_preserves_tab_level_floating_content(self):
+        with self.patched():
+            owner = self.open()
+            tab = self.document['spaces'][0]['tabs'][0]
+            floating = [{'id': 'user-float', 'content': {'mod': 'files'}}]
+            tab['floating'] = floating
+            self.assertIsNone(h.hc_close(owner, self.session))
+        saved = self.document['spaces'][0]['tabs'][0]
+        self.assertEqual(saved['floating'], floating)
+        self.assertEqual(saved['root']['children'], [])
+
+    def test_finished_session_retries_failed_layout_cleanup(self):
+        with self.patched():
+            owner = self.open()
+        owner.update(finished=True, layout_error='temporary core failure')
+        h.write(self.session/'herdr.json', owner)
+        with self.patched() as out, patch.object(h, 'load_state', return_value={}), \
+             patch.object(h, 'summary', return_value={'submitted': True, 'reopen': 0}), \
+             patch.object(h, 'hc_forget_tab', return_value=None) as cleanup:
+            h.finish(h.argparse.Namespace(session=str(self.session)))
+            cleanup.assert_called_once()
+            self.assertIsNone(json.loads(out.getvalue())['layout_error'])
+        self.assertIsNone(h.read(self.session/'herdr.json')['layout_error'])
 
 
 class HandoffTests(unittest.TestCase):
