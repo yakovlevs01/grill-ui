@@ -82,8 +82,13 @@ def _has_mod_pane(node, pane_id, session_str):
     return any(_has_mod_pane(child, pane_id, session_str) for child in node.get('children', []))
 
 
-def _register_mod_tab(owner, session_str, env):
-    """Ensure the grill-ui mod tab exists in the execution core's shared layout."""
+def _register_mod_tab(owner, session_str, env, place='pane'):
+    """Ensure the grill-ui mod pane exists in the execution core's shared layout.
+
+    `place='pane'` (default) splits the agent's own tab horizontally so Grill
+    appears right beside the agent terminal; `place='tab'` creates a separate
+    tab named 'Grill'.
+    """
     for _ in range(8):
         record = h.hc_rpc('doc.get', {'name': 'herdr-app'}, env)
         doc = record['value']
@@ -103,43 +108,60 @@ def _register_mod_tab(owner, session_str, env):
             require(tab in space['tabs'], 'Grill tab moved to another space')
             if existing_pane and _has_mod_pane(tab['root'], existing_pane, session_str):
                 reused = True
-                if tab.get('name') == 'Grill':
-                    return {'reused': True, 'tab_registered': True, 'named': True, 'layout_error': None}
+                if owner.get('place') == 'pane' or tab.get('name') == 'Grill':
+                    return {'reused': True, 'place': owner.get('place', 'tab'),
+                            'tab_registered': True, 'named': True, 'layout_error': None}
                 tab['name'] = 'Grill'
-            else:
-                # Tab ID exists without our mod pane — leave it untouched and create a fresh tab.
-                existing_tab = None
         if not reused:
-            tab_id = 'tb' + secrets.token_hex(16)
             pane_id = 'p' + secrets.token_hex(16)
-            owner['tab'] = tab_id
-            owner['pane'] = pane_id
-            space.setdefault('tabs', []).append({
-                'id': tab_id,
-                'name': 'Grill',
-                'root': {
-                    'id': tab_id,
-                    'type': 'row',
-                    'children': [{
-                        'id': pane_id,
-                        'type': 'block',
-                        'content': {
-                            'mod': MOD_NAME,
-                            'props': {
-                                'session': session_str,
-                                'host': owner['host'],
-                            },
-                        },
-                    }],
+            mod_block = {
+                'id': pane_id,
+                'type': 'block',
+                'content': {
+                    'mod': MOD_NAME,
+                    'props': {
+                        'session': session_str,
+                        'host': owner['host'],
+                    },
                 },
-            })
+            }
+            parent_tabs = [t for t in space.get('tabs', []) if t.get('id') == owner.get('parent_tab')]
+            if place == 'pane' and len(parent_tabs) == 1:
+                parent_tab = parent_tabs[0]
+                root = parent_tab['root']
+                if root.get('type') == 'row' and isinstance(root.get('children'), list):
+                    root['children'].append(mod_block)
+                else:
+                    parent_tab['root'] = {
+                        'id': 'r' + secrets.token_hex(16),
+                        'type': 'row',
+                        'children': [root, mod_block],
+                    }
+                owner['tab'] = parent_tab['id']
+                owner['pane'] = pane_id
+                owner['place'] = 'pane'
+            else:
+                tab_id = 'tb' + secrets.token_hex(16)
+                owner['tab'] = tab_id
+                owner['pane'] = pane_id
+                owner['place'] = 'tab'
+                space.setdefault('tabs', []).append({
+                    'id': tab_id,
+                    'name': 'Grill',
+                    'root': {
+                        'id': tab_id,
+                        'type': 'row',
+                        'children': [mod_block],
+                    },
+                })
         try:
             h.hc_rpc('doc.set', {'name': 'herdr-app', 'version': record['version'], 'value': doc}, env)
-            return {'reused': reused, 'tab_registered': True, 'named': True, 'layout_error': None}
+            return {'reused': reused, 'place': owner['place'],
+                    'tab_registered': True, 'named': True, 'layout_error': None}
         except ValueError as exc:
             if ': conflict:' not in str(exc):
                 raise
-    raise ValueError('Shared layout kept changing; retry open to register the Grill mod tab')
+    raise ValueError('Shared layout kept changing; retry open to register the Grill mod pane')
 
 
 def _forget_mod_tab(owner, session_str, env):
@@ -230,7 +252,8 @@ def open_frontend(session, args=None):
         env = h.hc_env(owner)
         write_notify_target(session, owner)
         ensure_server(session)
-        layout = _register_mod_tab(owner, str(session), env)
+        place = getattr(args, 'place', None) or owner.get('place') or 'pane'
+        layout = _register_mod_tab(owner, str(session), env, place=place)
         write(meta_path, owner)
         registry = DATA / 'active' / (registry_key(owner) + '.json')
         write(registry, {'session': str(session), 'frontend': NAME})

@@ -3,11 +3,14 @@
 import { View, div } from "gpui-kit";
 import {
   v_flex, h_flex, TextView, TextareaState, Textarea, InputState, Input, ScrollHandle,
+  h_resizable, resizable_panel,
 } from "gpui-base";
 import {
-  checking, notify, nextCommand, props, run, spaces, theme, window as win,
+  checking, notify, nextCommand, props, shared, setShared, spaces, theme, window as win,
 } from "herdr";
 import { GrillClient } from "./api.js";
+
+const WIDTHS_KEY = "grill-ui.widths";
 
 const MODES = {
   single: "Один вариант",
@@ -83,11 +86,15 @@ export default class GrillMod extends View {
     this.notifiedFile = null;
     this.reopenEditing = false;
     this.showList = true;
-    this.showChat = true;
+    this.showChat = false;
     this.expandedChat = false;
     this.showAgentPicker = false;
     this.customModelOpen = false;
-    this.size = { width: 1200, height: 760 };
+    this.size = { width: 820, height: 760 };
+    this.widths = { list: 220, chat: 360, ...(shared(WIDTHS_KEY) || {}) };
+    this.navZone = "options"; // "list" | "options"
+    this.optIndex = 0;
+    this.focusedInput = null; // "answer" | "message" | "reopen" | "customModel" | null
     this.syncingEditor = false;
     this.lastChatCount = 0;
 
@@ -96,18 +103,25 @@ export default class GrillMod extends View {
     this.centerScroll = ScrollHandle.new();
     this.chatScroll = ScrollHandle.new();
 
-    this.answerInput = TextareaState.new({ placeholder: "Свободный ответ или оговорки…" });
+    const trackFocus = (state, name) => {
+      state.on("focus", (_e, cx) => { this.focusedInput = name; cx.notify(); });
+      state.on("blur", (_e, cx) => { if (this.focusedInput === name) this.focusedInput = null; cx.notify(); });
+    };
+
+    this.answerInput = TextareaState.new({ placeholder: "Свободный ответ или оговорки… (Ctrl+Enter — подтвердить)" });
     this.answerInput.set_auto_grow(3, 9);
     this.answerInput.on("change", (_e, cx) => this.onAnswerChange(cx));
     this.answerInput.on("submit", (e, cx) => {
       if (e.secondary) this.confirmCurrent(cx);
     });
+    trackFocus(this.answerInput, "answer");
 
     this.reopenInput = TextareaState.new({ placeholder: "Что изменилось и почему нужно пересмотреть ответ?" });
     this.reopenInput.set_auto_grow(2, 6);
     this.reopenInput.on("submit", (e, cx) => {
       if (e.secondary) this.saveReopen(cx);
     });
+    trackFocus(this.reopenInput, "reopen");
 
     this.messageInput = TextareaState.new({ placeholder: "Вопрос для отдельного обсуждения… (Ctrl+Enter — отправить)" });
     this.messageInput.set_auto_grow(2, 6);
@@ -115,27 +129,39 @@ export default class GrillMod extends View {
     this.messageInput.on("submit", (e, cx) => {
       if (e.secondary) this.sendChat(false, cx);
     });
+    trackFocus(this.messageInput, "message");
 
     this.customModelInput = InputState.new({ placeholder: "ID модели (Enter — применить)" });
     this.customModelInput.on("submit", (_e, cx) => this.applyCustomModel(cx));
+    trackFocus(this.customModelInput, "customModel");
 
     if (checking()) {
-      // Render all three columns with an in-memory fixture during `herdr-app check`
-      // so every GPUI builder call is exercised without touching files or network.
+      // Render all views (selected & unselected rows, open question, chat) with an in-memory
+      // fixture during `herdr-app check` so every GPUI builder call is validated.
       this.loading = false;
+      this.showChat = true;
       this.showAgentPicker = true;
       this.state = {
         rounds: [{
           id: "r1", title: "Check", goal: "Check", context: "Check",
-          questions: [{
-            id: "Q1", title: "Sample", body: "Body **md**", recommendation: "Pick A",
-            context: "ctx", mode: "single", recommended: ["a"],
-            options: [{ id: "a", label: "Option A", description: "Desc" }],
-          }],
+          questions: [
+            {
+              id: "Q1", title: "Selected sample", body: "Body **md**", recommendation: "Pick A",
+              context: "ctx", mode: "single", recommended: ["a"],
+              options: [{ id: "a", label: "Option A", description: "Desc" }],
+            },
+            {
+              id: "Q2", title: "Unselected sample", body: "Body 2", recommendation: "Write text",
+              context: "ctx", mode: "text", options: [],
+            },
+          ],
         }],
         submitted_rounds: [], submissions: [], reopen: {}, finished: false,
         runtime: { harness: "codex", model: "m1", effort: "high" },
-        answers: { Q1: { selected: ["a"], text: "", confirmed: false } },
+        answers: {
+          Q1: { selected: ["a"], text: "", confirmed: false },
+          Q2: { selected: [], text: "", confirmed: false },
+        },
         branches: {
           Q1: {
             thread_id: "t1", runtime: { harness: "codex", model: "m1", effort: "high" },
@@ -143,8 +169,9 @@ export default class GrillMod extends View {
             status: "running", error: null, activity: "думает", started_at: Date.now() / 1000,
             partial: "Streaming…", summary: "Draft", input_draft: "",
           },
+          Q2: { thread_id: null, runtime: null, messages: [], status: "idle", error: null, summary: "" },
         },
-        numbers: { Q1: 1 }, notify: null, version: "1",
+        numbers: { Q1: 1, Q2: 2 }, notify: null, version: "1",
       };
       this.catalog = { ready: true, harnesses: { codex: { label: "Codex", models: [{ id: "m1", label: "m1", efforts: ["high"] }], efforts: ["high"] } } };
       this.unfolded = new Set([1]);
@@ -392,13 +419,17 @@ export default class GrillMod extends View {
     if (count > 0) this.chatScroll.scroll_to_item(count - 1);
   }
 
-  selectQuestion(qid, cx) {
+  selectQuestion(qid, cx, { keepZone = false } = {}) {
     if (!this.state || qid === this.qid) return;
     this.reopenEditing = false;
     this.showAgentPicker = false;
     const found = locateQuestion(this.state, qid);
     if (found) this.unfolded.add(found.roundIndex);
     this.qid = qid;
+    this.optIndex = 0;
+    if (!keepZone) {
+      this.navZone = (found?.q?.options?.length ?? 0) > 0 ? "options" : "list";
+    }
     this.loadEditorsFromState();
     cx.spawn(async (cx) => {
       try { await this.flush(); } catch {}
@@ -413,7 +444,40 @@ export default class GrillMod extends View {
     if (!all.length) return;
     const idx = this.qid ? all.indexOf(this.qid) : -1;
     const next = idx < 0 ? 0 : Math.max(0, Math.min(all.length - 1, idx + delta));
-    this.selectQuestion(all[next], cx);
+    this.selectQuestion(all[next], cx, { keepZone: true });
+  }
+
+  activeInputState() {
+    if (this.focusedInput === "answer") return this.answerInput;
+    if (this.focusedInput === "message") return this.messageInput;
+    if (this.focusedInput === "reopen") return this.reopenInput;
+    if (this.focusedInput === "customModel") return this.customModelInput;
+    return null;
+  }
+
+  pasteClipboard(cx) {
+    const target = this.activeInputState();
+    if (!target) return false;
+    const text = cx.read_from_clipboard();
+    if (text === undefined || text === "") return true;
+    target.replace(text);
+    if (this.focusedInput === "answer") this.onAnswerChange(cx);
+    else if (this.focusedInput === "message") this.onDraftChange(cx);
+    cx.notify();
+    return true;
+  }
+
+  saveWidths(mode, sizes) {
+    if (!Array.isArray(sizes) || !sizes.length) return;
+    const next = { ...this.widths };
+    if (mode === "lc" && sizes.length >= 2) next.list = Math.round(sizes[0]);
+    else if (mode === "cc" && sizes.length >= 2) next.chat = Math.round(sizes[1]);
+    else if (mode === "lcc" && sizes.length >= 3) {
+      next.list = Math.round(sizes[0]);
+      next.chat = Math.round(sizes[2]);
+    }
+    this.widths = next;
+    setShared(WIDTHS_KEY, next);
   }
 
   onAnswerChange(cx) {
@@ -483,7 +547,14 @@ export default class GrillMod extends View {
         this.setStatus("Ответ подтверждён.", false);
         if (nextUnconfirmed) {
           this.qid = nextUnconfirmed.id;
+          this.optIndex = 0;
+          const nextFound = locateQuestion(this.state, this.qid);
+          this.navZone = (nextFound?.q?.options?.length ?? 0) > 0 ? "options" : "list";
           this.loadEditorsFromState();
+          if (this.focusedInput === "answer") {
+            this.answerInput.blur();
+            this.handle.focus();
+          }
         }
         this.updateStatus();
       } catch (e) {
@@ -681,15 +752,106 @@ export default class GrillMod extends View {
   // --- Keyboard navigation ---------------------------------------------------
 
   onKeyDown(e, cx) {
-    const k = e.key;
+    const k = (e.key || "").toLowerCase();
+    const ctrl = Boolean(e.modifiers?.control);
+    const shift = Boolean(e.modifiers?.shift);
+    const ks = (e.keystroke || "").toLowerCase();
+
+    // Support Ctrl+Shift+V paste in all text fields (familiar terminal shortcut).
+    if ((ks === "ctrl-shift-v" || (ctrl && shift && k === "v")) && this.focusedInput) {
+      this.pasteClipboard(cx);
+      cx.stop_propagation();
+      return;
+    }
+
+    // Global function keys and Ctrl+S work from anywhere, including text inputs.
     if (k === "f2") { this.showList = !this.showList; cx.notify(); cx.stop_propagation(); return; }
-    if (k === "f7") { this.showChat = !this.showChat; this.expandedChat = false; cx.notify(); cx.stop_propagation(); return; }
+    if (k === "f7") { this.showChat = !this.showChat; if (!this.showChat) this.expandedChat = false; cx.notify(); cx.stop_propagation(); return; }
     if (k === "f3") { this.expandedChat = !this.expandedChat; if (this.expandedChat) this.showChat = true; cx.notify(); cx.stop_propagation(); return; }
     if (k === "f4" && this.qid && this.isOpen(this.qid)) { this.answerInput.focus(); cx.stop_propagation(); return; }
     if (k === "f6" && this.qid && !this.state?.finished) { this.showChat = true; this.messageInput.focus(); cx.stop_propagation(); return; }
+    if (ks === "ctrl-s" || (ctrl && !shift && k === "s")) { this.confirmCurrent(cx); cx.stop_propagation(); return; }
+
+    // While typing inside a text field, Esc returns keyboard focus to navigation;
+    // all other keys stay with the text editor.
+    if (this.focusedInput) {
+      if (k === "escape") {
+        this.activeInputState()?.blur();
+        this.handle.focus();
+        cx.notify();
+        cx.stop_propagation();
+      }
+      return;
+    }
+
+    const found = locateQuestion(this.state, this.qid);
+    const opts = found?.q?.options ?? [];
+    const live = Boolean(this.qid && this.isOpen(this.qid) && !this.state?.finished);
+
+    if (k === "left") {
+      this.showList = true;
+      this.navZone = "list";
+      cx.notify();
+      cx.stop_propagation();
+      return;
+    }
+    if (k === "right") {
+      if (opts.length > 0 && live) {
+        this.navZone = "options";
+        this.optIndex = Math.max(0, Math.min(opts.length - 1, this.optIndex));
+        cx.notify();
+      } else if (live) {
+        this.answerInput.focus();
+      }
+      cx.stop_propagation();
+      return;
+    }
+
+    if (this.navZone === "options" && opts.length > 0 && live) {
+      if (k === "up") {
+        this.optIndex = (this.optIndex - 1 + opts.length) % opts.length;
+        cx.notify();
+        cx.stop_propagation();
+        return;
+      }
+      if (k === "down") {
+        this.optIndex = (this.optIndex + 1) % opts.length;
+        cx.notify();
+        cx.stop_propagation();
+        return;
+      }
+      if (k === "space" || k === " ") {
+        const opt = opts[this.optIndex];
+        if (opt) this.toggleOption(opt.id, cx);
+        cx.stop_propagation();
+        return;
+      }
+      if (k === "enter") {
+        const ans = this.state.answers[this.qid];
+        if (!ans?.selected?.length && !(ans?.text ?? "").trim()) {
+          const opt = opts[this.optIndex];
+          if (opt) this.toggleOption(opt.id, cx);
+        } else {
+          this.confirmCurrent(cx);
+        }
+        cx.stop_propagation();
+        return;
+      }
+    }
+
+    // List zone (or text-only / submitted question): up/down switches questions.
     if (k === "up") { this.stepQuestion(-1, cx); cx.stop_propagation(); return; }
     if (k === "down") { this.stepQuestion(1, cx); cx.stop_propagation(); return; }
-    if (e.control && k === "s") { this.confirmCurrent(cx); cx.stop_propagation(); return; }
+    if (k === "enter" && this.navZone === "list" && live) {
+      if (opts.length > 0) {
+        this.navZone = "options";
+        this.optIndex = 0;
+        cx.notify();
+      } else {
+        this.answerInput.focus();
+      }
+      cx.stop_propagation();
+    }
   }
 
   // --- Rendering helpers -----------------------------------------------------
@@ -740,17 +902,38 @@ export default class GrillMod extends View {
       ? `Отправить все ответы${reopenCount ? ` (+${reopenCount} ↺)` : ""}`
       : `Отправить пересмотр (${reopenCount})`;
 
+    const branch = this.qid ? this.state?.branches?.[this.qid] : null;
+    const msgCount = branch?.messages?.length ?? 0;
+    const chatRunning = branch?.status === "running";
+    const chatBtnLabel = chatRunning ? "Чат…" : msgCount > 0 ? `Чат (${msgCount})` : "Обсудить";
+
+    const listShown = this.showList && !(this.showChat && this.size.width < 980);
+
     return h_flex()
-      .w_full().h(42).px(14).gap(10).items_center().justify_between()
+      .w_full().h(42).px(10).gap(8).items_center().justify_between()
       .bg(t.chrome).border_b_1().border_color(t.border)
       .child(
-        h_flex().gap(8).items_center().min_w(0).flex_1()
+        h_flex().gap(7).items_center().min_w(0).flex_1()
+          .child(
+            h_flex()
+              .id("tog-list")
+              .w(26).h(26).items_center().justify_center().rounded(5)
+              .when(listShown, (el) => el.bg(t.surface))
+              .text_color(listShown ? t.foreground : t.dim).text_size(13)
+              .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => {
+                this.showList = !this.showList;
+                if (this.showList && this.size.width < 760) this.showChat = false;
+                cx.notify();
+              })
+              .child("◧")
+          )
           .child(div().text_size(13).font_semibold().text_color(t.accent).child("Grill"))
           .child(div().text_size(12).text_color(t.dim).child("·"))
           .child(div().text_size(13).font_medium().text_color(t.foreground).truncate().child(title))
           .when(Boolean(cur), (el) =>
             el.child(
-              div().px(7).py(2).rounded(5).bg(t.surface).border_1().border_color(t.border)
+              div().px(6).py(2).rounded(5).bg(t.surface).border_1().border_color(t.border)
                 .text_size(11).text_color(confirmed === total ? (t.done || t.ansi2) : t.muted)
                 .child(`${confirmed}/${total}`)
             )
@@ -758,10 +941,12 @@ export default class GrillMod extends View {
       )
       .child(
         h_flex().gap(6).items_center()
-          .child(this.btn("tog-list", "Список", (cx) => { this.showList = !this.showList; cx.notify(); }, t, { active: this.showList }))
-          .child(this.btn("tog-chat", "Чат", (cx) => { this.showChat = !this.showChat; this.expandedChat = false; cx.notify(); }, t, { active: this.showChat && !this.expandedChat }))
-          .when(this.showChat, (el) =>
-            el.child(this.btn("tog-wide", this.expandedChat ? "Обычный чат" : "Широкий чат", (cx) => { this.expandedChat = !this.expandedChat; cx.notify(); }, t, { active: this.expandedChat }))
+          .when(Boolean(this.qid), (el) =>
+            el.child(this.btn("tog-chat", chatBtnLabel, (cx) => {
+              this.showChat = !this.showChat;
+              if (!this.showChat) this.expandedChat = false;
+              cx.notify();
+            }, t, { active: this.showChat }))
           )
           .when(Boolean(cur || reopenCount > 0) && !this.state?.finished, (el) =>
             el.child(this.btn("submit-all", submitLabel, (cx) => this.submitRound(cx), t, {
@@ -825,9 +1010,15 @@ export default class GrillMod extends View {
           h_flex()
             .id(`q-row-${q.id}`)
             .w_full().px(10).py(7).gap(7).items_start().rounded(6)
-            .bg(selected ? t.selected : "transparent")
+            .when(selected, (el) => el.bg(t.selected))
+            .when(selected && this.navZone === "list" && !this.focusedInput, (el) => el.border_l_2().border_color(t.accent))
             .cursor_pointer().hover((s) => s.bg(selected ? t.selected : t.hover))
-            .on_click((_e, cx) => this.selectQuestion(q.id, cx))
+            .on_click((_e, cx) => {
+              this.navZone = "list";
+              this.activeInputState()?.blur();
+              this.handle.focus();
+              this.selectQuestion(q.id, cx, { keepZone: true });
+            })
             .child(div().w(14).text_size(12).font_semibold().text_color(markColor).child(mark))
             .child(
               div().flex_1().min_w(0).text_size(12.5)
@@ -856,7 +1047,7 @@ export default class GrillMod extends View {
     }
 
     return v_flex()
-      .w(248).h_full().bg(t.chrome).border_r_1().border_color(t.border)
+      .size_full().min_h(0).bg(t.chrome).border_r_1().border_color(t.border)
       .child(
         v_flex()
           .id("list-scroll")
@@ -907,16 +1098,25 @@ export default class GrillMod extends View {
     const num = this.state.numbers?.[q.id] ?? "?";
     const amber = t.ansi3 || t.working;
 
-    const optionCards = (q.options || []).map((opt) => {
+    const optionCards = (q.options || []).map((opt, idx) => {
       const chosen = (ans.selected || []).includes(opt.id);
       const isRec = recommended.has(opt.id);
+      const kbdFocused = live && this.navZone === "options" && !this.focusedInput && idx === this.optIndex;
       const glyph = mode === "multiple" ? (chosen ? "☑" : "☐") : (chosen ? "●" : "○");
+      const borderCol = kbdFocused ? t.accent : chosen ? t.accent : isRec ? amber : t.border;
       return h_flex()
         .id(`opt-${q.id}-${opt.id}`)
         .w_full().p(10).gap(10).items_start().rounded(8)
-        .border_1().border_color(chosen ? t.accent : isRec ? amber : t.border)
-        .bg(chosen ? t.selected : t.surface)
-        .when(live, (el) => el.cursor_pointer().hover((s) => s.bg(chosen ? t.selected : t.hover)).on_click((_e, cx) => this.toggleOption(opt.id, cx)))
+        .border_1().border_color(borderCol)
+        .when(kbdFocused, (el) => el.border_l_2().border_color(t.accent))
+        .bg(chosen ? t.selected : kbdFocused ? t.hover : t.surface)
+        .when(live, (el) => el.cursor_pointer().hover((s) => s.bg(chosen ? t.selected : t.hover)).on_click((_e, cx) => {
+          this.optIndex = idx;
+          this.navZone = "options";
+          this.activeInputState()?.blur();
+          this.handle.focus();
+          this.toggleOption(opt.id, cx);
+        }))
         .child(div().pt(1).text_size(13).text_color(chosen ? t.accent : t.dim).child(glyph))
         .child(
           v_flex().flex_1().min_w(0).gap(3)
@@ -984,7 +1184,7 @@ export default class GrillMod extends View {
                     .child(Textarea.new(this.answerInput).w_full().text_size(13).text_color(t.foreground))
                 )
                 .child(
-                  h_flex().pt(4).gap(8).items_center()
+                  h_flex().pt(4).gap(8).items_center().justify_end()
                     .child(this.btn("confirm-btn", ans.confirmed ? "✓ Подтверждено" : "Подтвердить ответ", (cx) => this.confirmCurrent(cx), t, { primary: !ans.confirmed }))
                 )
             )
@@ -1180,19 +1380,36 @@ export default class GrillMod extends View {
       );
     }
 
+    const fullChat = this.expandedChat || this.size.width < 760;
+
     return v_flex()
-      .when(this.expandedChat, (el) => el.flex_1().min_w(0))
-      .when(!this.expandedChat, (el) => el.w(this.size.width < 1100 ? 320 : 400))
-      .h_full().bg(t.chrome).border_l_1().border_color(t.border)
-      // Chat panel header with agent selector toggle
+      .size_full().min_h(0).bg(t.chrome).when(!fullChat, (el) => el.border_l_1().border_color(t.border))
+      // Chat panel header with back/close and agent selector toggle
       .child(
-        h_flex().w_full().h(36).px(12).items_center().justify_between().border_b_1().border_color(t.border)
-          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Обсуждение"))
+        h_flex().w_full().h(36).px(10).gap(6).items_center().justify_between().border_b_1().border_color(t.border)
           .child(
-            this.pill("agent-tog", runtimeLabel(this.state.runtime), this.showAgentPicker, (cx) => {
-              this.showAgentPicker = !this.showAgentPicker;
-              cx.notify();
-            }, t)
+            h_flex().gap(6).items_center()
+              .child(this.btn("chat-close", fullChat ? "← К вопросу" : "✕", (cx) => {
+                this.showChat = false;
+                this.expandedChat = false;
+                cx.notify();
+              }, t))
+              .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Обсуждение"))
+          )
+          .child(
+            h_flex().gap(5).items_center()
+              .when(this.size.width >= 760, (el) =>
+                el.child(this.pill("chat-expand", this.expandedChat ? "Узкий" : "Шире", this.expandedChat, (cx) => {
+                  this.expandedChat = !this.expandedChat;
+                  cx.notify();
+                }, t))
+              )
+              .child(
+                this.pill("agent-tog", runtimeLabel(this.state.runtime), this.showAgentPicker, (cx) => {
+                  this.showAgentPicker = !this.showAgentPicker;
+                  cx.notify();
+                }, t)
+              )
           )
       )
       .when(this.showAgentPicker && !finished, (el) => el.child(this.renderAgentPicker(branch, t)))
@@ -1244,9 +1461,11 @@ export default class GrillMod extends View {
           .text_color(this.statusError ? (t.ansi1 || t.blocked) : t.muted)
           .child(this.statusText || "")
       )
-      .child(
-        div().pl(12).text_size(11).text_color(t.dim)
-          .child("↑/↓ вопросы · Ctrl+Enter подтвердить · F2 список · F7 чат · F3 широкий чат")
+      .when(this.size.width >= 760, (el) =>
+        el.child(
+          div().pl(12).text_size(11).text_color(t.dim)
+            .child("←/→ список/варианты · ↑/↓ выбор · Space отметить · Enter подтвердить · F7 чат")
+        )
       );
   }
 
@@ -1273,6 +1492,34 @@ export default class GrillMod extends View {
         );
     }
 
+    const fullChat = this.showChat && (this.expandedChat || this.size.width < 760);
+    const listVisible = this.showList && !fullChat && !(this.showChat && this.size.width < 980);
+    const listW = Math.max(150, Math.min(360, this.widths.list ?? 220));
+    const chatW = Math.max(260, Math.min(560, this.widths.chat ?? 360));
+
+    let body;
+    if (fullChat) {
+      body = this.renderChat(t);
+    } else if (listVisible && this.showChat) {
+      body = h_resizable("grill-lcc").size_full()
+        .on_resize((sizes) => this.saveWidths("lcc", sizes))
+        .child(resizable_panel().size(listW).size_range(150, 360).child(this.renderList(t)))
+        .child(resizable_panel().size_range(300).child(this.renderQuestionCenter(t)))
+        .child(resizable_panel().size(chatW).size_range(260, 560).child(this.renderChat(t)));
+    } else if (listVisible) {
+      body = h_resizable("grill-lc").size_full()
+        .on_resize((sizes) => this.saveWidths("lc", sizes))
+        .child(resizable_panel().size(listW).size_range(150, 360).child(this.renderList(t)))
+        .child(resizable_panel().size_range(260).child(this.renderQuestionCenter(t)));
+    } else if (this.showChat) {
+      body = h_resizable("grill-cc").size_full()
+        .on_resize((sizes) => this.saveWidths("cc", sizes))
+        .child(resizable_panel().size_range(260).child(this.renderQuestionCenter(t)))
+        .child(resizable_panel().size(chatW).size_range(260, 560).child(this.renderChat(t)));
+    } else {
+      body = this.renderQuestionCenter(t);
+    }
+
     return v_flex()
       .id("grill-root")
       .size_full()
@@ -1287,12 +1534,7 @@ export default class GrillMod extends View {
         }
       })
       .child(this.renderHeader(t))
-      .child(
-        h_flex().flex_1().min_h(0).w_full()
-          .when(this.showList && !this.expandedChat, (el) => el.child(this.renderList(t)))
-          .when(!this.expandedChat, (el) => el.child(this.renderQuestionCenter(t)))
-          .when(this.showChat || this.expandedChat, (el) => el.child(this.renderChat(t)))
-      )
+      .child(div().flex_1().min_h(0).w_full().child(body))
       .child(this.renderFooter(t));
   }
 }

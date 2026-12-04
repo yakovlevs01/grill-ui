@@ -86,7 +86,7 @@ class HerdrModFrontendTests(unittest.TestCase):
         self.version += 1
         return {'version': self.version}
 
-    def test_open_reuses_tab_preserves_focus_and_finish_prunes_only_own_pane(self):
+    def test_open_reuses_pane_beside_agent_and_finish_prunes_only_own_pane(self):
         with patch.dict(os.environ, {'HC_TERMINAL_ID': 't7'}, clear=False), \
              patch.object(h, 'hc_context', return_value=dict(self.owner)), \
              patch.object(h, 'hc_rpc', self.rpc), \
@@ -95,15 +95,19 @@ class HerdrModFrontendTests(unittest.TestCase):
              patch.object(herdr_mod, 'DATA', self.root / 'data'):
             opened = herdr_mod.open_frontend(self.session)
             self.assertEqual(opened['frontend'], 'herdr-mod')
+            self.assertEqual(opened['place'], 'pane')
+            self.assertEqual(opened['tab'], 'tb1')
             self.assertFalse(opened['reused'])
             self.assertFalse(opened['focused'])
             self.assertTrue(opened['tab_registered'] and opened['named'])
-            # Layout has our mod tab with props.session, parent focus untouched.
+            # Layout has our mod pane beside the parent terminal in tb1; parent name & focus untouched.
             tabs = self.document['spaces'][0]['tabs']
-            self.assertEqual(len(tabs), 2)
-            self.assertEqual(tabs[1]['name'], 'Grill')
-            pane = tabs[1]['root']['children'][0]
-            self.assertEqual(pane['content'], {
+            self.assertEqual(len(tabs), 1)
+            self.assertEqual(tabs[0]['name'], 'Parent')
+            children = tabs[0]['root']['children']
+            self.assertEqual(len(children), 2)
+            self.assertEqual(children[0]['content'], {'terminal': 't7'})
+            self.assertEqual(children[1]['content'], {
                 'mod': 'grill-ui',
                 'props': {'session': str(self.session), 'host': h.socket.gethostname()},
             })
@@ -114,20 +118,17 @@ class HerdrModFrontendTests(unittest.TestCase):
             self.assertEqual(notify['parent_terminal'], 't7')
             # alive() sees our mod pane.
             self.assertTrue(herdr_mod.alive(self.session))
-            # Repeat open reuses tab without creating duplicates.
+            # Repeat open reuses pane without creating duplicates.
             again = herdr_mod.open_frontend(self.session)
             self.assertTrue(again['reused'])
-            self.assertEqual(again['tab'], opened['tab'])
-            self.assertEqual(len(self.document['spaces'][0]['tabs']), 2)
-            # If user closes the tab, open creates a fresh tab for the same session.
-            self.document['spaces'][0]['tabs'].pop()
+            self.assertEqual(again['pane'], opened['pane'])
+            self.assertEqual(len(self.document['spaces'][0]['tabs'][0]['root']['children']), 2)
+            # If user closes the mod pane, open creates a fresh pane beside parent.
+            self.document['spaces'][0]['tabs'][0]['root']['children'].pop()
             self.assertFalse(herdr_mod.alive(self.session))
             reopened = herdr_mod.open_frontend(self.session)
             self.assertFalse(reopened['reused'])
-            self.assertNotEqual(reopened['tab'], opened['tab'])
-            # Add a foreign pane beside our mod pane; finish must preserve the foreign pane.
-            self.document['spaces'][0]['tabs'][1]['root']['children'].append(
-                {'id': 'foreign', 'type': 'block', 'content': {'terminal': 't99'}})
+            self.assertNotEqual(reopened['pane'], opened['pane'])
             # Mark round submitted so finish is allowed.
             store = g.Store(self.session)
             for qid in store.state['answers']:
@@ -138,15 +139,15 @@ class HerdrModFrontendTests(unittest.TestCase):
             stop.assert_called_once_with(self.session)
             self.assertTrue(done['finished'])
             self.assertIsNone(done['layout_error'])
-            # Foreign pane survived, our mod pane is gone, parent tab untouched.
-            self.assertEqual(len(self.document['spaces'][0]['tabs']), 2)
-            self.assertEqual(self.document['spaces'][0]['tabs'][1]['root']['children'],
-                             [{'id': 'foreign', 'type': 'block', 'content': {'terminal': 't99'}}])
+            # Parent terminal pane survived intact, our mod pane is gone.
+            self.assertEqual(len(self.document['spaces'][0]['tabs']), 1)
+            self.assertEqual(self.document['spaces'][0]['tabs'][0]['root']['children'],
+                             [{'id': 'p1', 'type': 'block', 'content': {'terminal': 't7'}}])
             # Repeat finish is idempotent.
             done2 = herdr_mod.close_frontend(self.session)
             self.assertTrue(done2['already_finished'])
 
-    def test_cas_conflict_retry_on_open_and_finish_removes_empty_tab(self):
+    def test_place_tab_opens_separate_tab_and_cas_conflict_retry_removes_empty_tab(self):
         raced = []
         def conflicting_rpc(method, params, env):
             if method == 'doc.set' and not raced:
@@ -162,10 +163,12 @@ class HerdrModFrontendTests(unittest.TestCase):
              patch.object(herdr_mod, 'ensure_server'), \
              patch.object(herdr_mod, 'herdr_app_home', return_value=self.root / 'no-app-home'), \
              patch.object(herdr_mod, 'DATA', self.root / 'data'):
-            herdr_mod.open_frontend(self.session)
+            opened = herdr_mod.open_frontend(self.session, argparse.Namespace(place='tab'))
+            self.assertEqual(opened['place'], 'tab')
             self.assertEqual(len(raced), 1)
             self.assertEqual(self.document['concurrent'], 'kept')
             self.assertEqual(len(self.document['spaces'][0]['tabs']), 2)
+            self.assertEqual(self.document['spaces'][0]['tabs'][1]['name'], 'Grill')
             store = g.Store(self.session)
             for qid in store.state['answers']:
                 store.answer(qid, {'selected': [], 'text': 'done', 'confirmed': True})

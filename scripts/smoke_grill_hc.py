@@ -355,18 +355,19 @@ def mod_scenario(base, remote, log):
         before_terms = len(hc(env, 'ls')['terminals'])
         opened = json.loads(command('open', '--session', session, '--ui', 'herdr-mod').stdout)
         record('open', opened)
-        assert opened['frontend'] == 'herdr-mod' and not opened['reused'] and not opened['focused']
+        assert opened['frontend'] == 'herdr-mod' and opened['place'] == 'pane'
+        assert not opened['reused'] and not opened['focused']
         assert opened['tab_registered'] and opened['named'] and not opened['layout_error']
         assert len(hc(env, 'ls')['terminals']) == before_terms, 'herdr-mod should not spawn a terminal'
         after_doc = rpc(env, 'doc.get', {'name': 'herdr-app'})['value']
-        assert len(after_doc['spaces'][0]['tabs']) == 2
-        mod_tab = after_doc['spaces'][0]['tabs'][1]
-        assert mod_tab['name'] == 'Grill'
-        assert mod_tab['root']['children'][0]['content'] == {
+        assert len(after_doc['spaces'][0]['tabs']) == 1
+        parent_children = after_doc['spaces'][0]['tabs'][0]['root']['children']
+        assert len(parent_children) == 2 and parent_children[0]['content'] == {'terminal': agent}
+        assert parent_children[1]['content'] == {
             'mod': 'grill-ui', 'props': {'session': str(session.resolve()), 'host': socket.gethostname()},
         }
         again = json.loads(command('open', '--session', session, '--ui', 'herdr-mod').stdout)
-        assert again['reused'] and again['tab'] == opened['tab']
+        assert again['reused'] and again['pane'] == opened['pane']
 
         api = Client(session)
         assert api.healthy()
@@ -393,7 +394,7 @@ def mod_scenario(base, remote, log):
         assert not (execution / 'forbidden-app').exists(), 'herdr-app CLI was called'
         if remote:
             mixed = rpc(env, 'doc.get', {'name': 'herdr-app'})
-            mixed['value']['spaces'][0]['tabs'][1]['root']['children'].append(
+            mixed['value']['spaces'][0]['tabs'][0]['root']['children'].append(
                 {'id': 'foreign-pane', 'type': 'block', 'content': {'terminal': sentinel}})
             rpc(env, 'doc.set', {'name': 'herdr-app', 'version': mixed['version'], 'value': mixed['value']})
         finished = json.loads(command('finish', '--session', session).stdout)
@@ -401,12 +402,13 @@ def mod_scenario(base, remote, log):
         assert finished['finished'] and finished['frontend'] == 'herdr-mod' and not finished['layout_error']
         eventually(lambda: not api.healthy(), 'mod server stopped')
         final_doc = rpc(env, 'doc.get', {'name': 'herdr-app'})['value']
-        assert final_doc['spaces'][0]['tabs'][0] == doc['spaces'][0]['tabs'][0]
         if remote:
-            assert final_doc['spaces'][0]['tabs'][1]['root']['children'] == [
-                {'id': 'foreign-pane', 'type': 'block', 'content': {'terminal': sentinel}}]
+            assert final_doc['spaces'][0]['tabs'][0]['root']['children'] == [
+                {'id': 'parent-pane', 'type': 'block', 'content': {'terminal': agent}},
+                {'id': 'foreign-pane', 'type': 'block', 'content': {'terminal': sentinel}},
+            ]
         else:
-            assert len(final_doc['spaces'][0]['tabs']) == 1, 'empty mod Grill tab remains'
+            assert final_doc['spaces'][0]['tabs'][0] == doc['spaces'][0]['tabs'][0]
         assert final_doc['active'] == doc['active']
         assert final_doc['spaces'][0]['active'] == doc['spaces'][0]['active']
         record('PASS', {'mode': 'remote-loopback' if remote else 'local', 'app_calls': 0})

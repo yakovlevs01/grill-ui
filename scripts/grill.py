@@ -101,6 +101,8 @@ def main():
     p = subs.add_parser('open')
     p.add_argument('--session', required=True)
     p.add_argument('--ui', choices=['auto', *ADAPTERS.keys()], default='auto')
+    p.add_argument('--place', choices=['pane', 'tab'], default=None,
+                   help='Placement for herdr-mod: side-by-side pane in agent tab (default) or separate tab')
     p.add_argument('--focus', action='store_true', help='Deprecated compatibility flag; never switches tabs')
     p.add_argument('--no-notify', action='store_true', help='Disable automatic parent-agent notification (manual mode)')
     p.set_defaults(func=cmd_open)
