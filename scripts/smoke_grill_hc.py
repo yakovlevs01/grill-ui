@@ -294,6 +294,133 @@ print(json.dumps(result))
         run([HC, 'server', 'stop'], env, check=False)
 
 
+def mod_scenario(base, remote, log):
+    """Real-core end-to-end smoke for `--ui herdr-mod` and server-side hc send."""
+    from grill_client import Client
+    execution = base / 'execution'
+    env = isolated(execution)
+    client_env = None
+    session = execution / 'grill-mod'
+    evidence = base / 'evidence'
+    evidence.mkdir()
+
+    def record(label, data):
+        log.append(f'[herdr-mod] {label}: ' + json.dumps(data, ensure_ascii=False))
+        print(log[-1], flush=True)
+
+    try:
+        hc(env, 'server', 'start')
+        agent = hc(env, 'run', '--bg', '--no-parent', '--no-notify',
+                   '--label', 'herdr.space=smoke-space', '--label', 'herdr.tab=smoke-parent',
+                   '--', sys.executable, __file__, '--receiver', execution)['address']
+        hc(env, 'wait', agent, '--timeout', '10')
+        receiver_env = read(execution / 'receiver-env.json')
+        parent_env = {**env, **receiver_env}
+        sentinel = hc(env, 'run', '--bg', '--no-parent', '--no-notify', '--', 'cat')['address']
+        doc = {'version': 1, 'spaces': [{'id': 'smoke-space', 'name': 'Fixture',
+               'folder': str(execution), 'active': 'smoke-parent', 'tabs': [
+               {'id': 'smoke-parent', 'name': 'Parent', 'root': {'id': 'parent-root', 'type': 'row',
+                'children': [{'id': 'parent-pane', 'type': 'block', 'content': {'terminal': agent}}]}}]}],
+               'active': 'smoke-space', 'smoke_preserve': {'key': 'untouched'}}
+        rpc(env, 'doc.set', {'name': 'herdr-app', 'version': 0, 'value': doc})
+        if remote:
+            client_env = isolated(base / 'client')
+            hc(client_env, 'server', 'start')
+            transport = base / 'transport'
+            transport.write_text('#!/bin/sh\nexec env -i ' + shlex.join(
+                [f'{k}={v}' for k, v in env.items()] + [HC, 'connect']) + '\n')
+            transport.chmod(0o700)
+            hc(client_env, 'machine', 'add', '--via', str(transport), '--name', 'fixture',
+               '--session', 'grill-smoke')
+            assert hc(client_env, 'get', 'fixture/' + agent)['state'] == 'live'
+
+        def command(*args, check=True):
+            argv = [sys.executable, ROOT / 'scripts' / 'grill.py', *args]
+            if remote:
+                argv = [HC, 'exec', '--on', 'fixture', '--', 'env',
+                        *[f'{k}={v}' for k, v in parent_env.items() if k.startswith('HC_')], *argv]
+                return run(argv, client_env, check)
+            return run(argv, parent_env, check)
+
+        def round_doc(n):
+            return {'id': f'r{n}', 'title': f'Mod round {n}', 'goal': 'Mod smoke', 'context': 'Own smoke fixture',
+                    'questions': [{'id': f'MQ{n}', 'title': f'Mod question {n}',
+                    'body': 'Choose fixture', 'context': 'Own fixture', 'mode': 'single', 'recommendation': 'Choose yes',
+                    'recommended': ['yes'], 'options': [{'id': 'yes', 'label': 'Yes'}]}]}
+
+        round1 = execution / 'round1.json'
+        write(round1, round_doc(1))
+        command('init', '--session', session, '--round', round1,
+                '--cwd', execution, '--harness', 'codex', '--model', 'smoke', '--effort', 'high')
+        before_terms = len(hc(env, 'ls')['terminals'])
+        opened = json.loads(command('open', '--session', session, '--ui', 'herdr-mod').stdout)
+        record('open', opened)
+        assert opened['frontend'] == 'herdr-mod' and not opened['reused'] and not opened['focused']
+        assert opened['tab_registered'] and opened['named'] and not opened['layout_error']
+        assert len(hc(env, 'ls')['terminals']) == before_terms, 'herdr-mod should not spawn a terminal'
+        after_doc = rpc(env, 'doc.get', {'name': 'herdr-app'})['value']
+        assert len(after_doc['spaces'][0]['tabs']) == 2
+        mod_tab = after_doc['spaces'][0]['tabs'][1]
+        assert mod_tab['name'] == 'Grill'
+        assert mod_tab['root']['children'][0]['content'] == {
+            'mod': 'grill-ui', 'props': {'session': str(session.resolve()), 'host': socket.gethostname()},
+        }
+        again = json.loads(command('open', '--session', session, '--ui', 'herdr-mod').stdout)
+        assert again['reused'] and again['tab'] == opened['tab']
+
+        api = Client(session)
+        assert api.healthy()
+        for n in (1, 2):
+            if n == 2:
+                r2 = execution / 'round2.json'
+                write(r2, round_doc(2))
+                command('add-round', '--session', session, '--round', r2)
+                reopened = json.loads(command('open', '--session', session).stdout)
+                assert reopened['reused'] and reopened['frontend'] == 'herdr-mod'
+            api.request('/api/answer', {'question_id': f'MQ{n}', 'selected': ['yes'], 'text': '', 'confirmed': True})
+            sub = api.request('/api/submit', {})
+            assert sub['round_id'] == f'r{n}'
+            # Server-side hc send wakes the receiver agent even without any TUI running.
+            notice = eventually(lambda: (execution / 'notices.txt').read_text()
+                                if (execution / 'notices.txt').exists()
+                                and sub['file'] in (execution / 'notices.txt').read_text() else None,
+                                f'server-side hc send for mod round {n}')
+            assert notice.count(sub['file']) == 1
+            snap = eventually(lambda: st if (st := api.request('/api/state')).get('notify', {}).get('status') == 'sent' else None,
+                              f'notify status sent for round {n}')
+            record(f'round {n} submit/notify', {'file': sub['file'], 'notify': snap['notify']})
+
+        assert not (execution / 'forbidden-app').exists(), 'herdr-app CLI was called'
+        if remote:
+            mixed = rpc(env, 'doc.get', {'name': 'herdr-app'})
+            mixed['value']['spaces'][0]['tabs'][1]['root']['children'].append(
+                {'id': 'foreign-pane', 'type': 'block', 'content': {'terminal': sentinel}})
+            rpc(env, 'doc.set', {'name': 'herdr-app', 'version': mixed['version'], 'value': mixed['value']})
+        finished = json.loads(command('finish', '--session', session).stdout)
+        record('finish', finished)
+        assert finished['finished'] and finished['frontend'] == 'herdr-mod' and not finished['layout_error']
+        eventually(lambda: not api.healthy(), 'mod server stopped')
+        final_doc = rpc(env, 'doc.get', {'name': 'herdr-app'})['value']
+        assert final_doc['spaces'][0]['tabs'][0] == doc['spaces'][0]['tabs'][0]
+        if remote:
+            assert final_doc['spaces'][0]['tabs'][1]['root']['children'] == [
+                {'id': 'foreign-pane', 'type': 'block', 'content': {'terminal': sentinel}}]
+        else:
+            assert len(final_doc['spaces'][0]['tabs']) == 1, 'empty mod Grill tab remains'
+        assert final_doc['active'] == doc['active']
+        assert final_doc['spaces'][0]['active'] == doc['spaces'][0]['active']
+        record('PASS', {'mode': 'remote-loopback' if remote else 'local', 'app_calls': 0})
+    finally:
+        if (session / 'server.json').exists():
+            try:
+                Client(session).request('/api/shutdown', {})
+            except (OSError, ValueError):
+                pass
+        if client_env:
+            run([HC, 'server', 'stop'], client_env, check=False)
+        run([HC, 'server', 'stop'], env, check=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receiver', type=Path)
@@ -310,10 +437,16 @@ def main():
         local = base / 'local'
         local.mkdir()
         scenario(local, False, log)
+        local_mod = base / 'local-mod'
+        local_mod.mkdir()
+        mod_scenario(local_mod, False, log)
         if args.remote:
             remote = base / 'remote'
             remote.mkdir()
             scenario(remote, True, log)
+            remote_mod = base / 'remote-mod'
+            remote_mod.mkdir()
+            mod_scenario(remote_mod, True, log)
     except Exception:
         log.append(traceback.format_exc())
         code = 1

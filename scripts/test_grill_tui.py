@@ -329,7 +329,11 @@ class UITests(unittest.IsolatedAsyncioTestCase):
                     await pilot.pause()
                     await pilot.click('#submit')
                     await pilot.pause()
-                    notify.assert_called_once_with(self.fixture.root.resolve())
+                    self.store.wait_notify()
+                    await app.tick()
+                    await pilot.pause()
+                    self.assertEqual(notify.call_count, 1)
+                    self.assertEqual(notify.call_args.args[0], self.fixture.root.resolve())
                     self.assertFalse(app.query('#return'))
                     self.assertIn(expected, app.submit_notice)
                     if effect is None:
@@ -482,23 +486,24 @@ class UITests(unittest.IsolatedAsyncioTestCase):
     async def test_next_round_arriving_during_notice_keeps_its_answer_focus(self):
         test_grill_ui.answer_all(self.store)
         app = GrillApp(self.fixture.root, self.api)
-        async def deliver(path):
+        def deliver(session, payload):
             doc = test_grill_ui.next_round()
             doc['questions'] = [dict(doc['questions'][0], mode='single',
                                      options=[{'id': 'yes', 'label': 'Yes'}], recommended=['yes'])]
             self.store.add_round(doc)
+            return True
+        self.store.notifier = deliver
+        async with app.run_test(size=(150, 45)) as pilot:
+            await pilot.pause()
+            await pilot.click('#submit')
+            self.store.wait_notify()
             await app.tick()
-            return 'Notice delivered'
-        with patch.object(app, 'notify_agent', side_effect=deliver):
-            async with app.run_test(size=(150, 45)) as pilot:
-                await pilot.pause()
-                await pilot.click('#submit')
-                await pilot.pause()
-                self.assertEqual(app.qid, 'Q4')
-                self.assertIs(app.focused, app.query_one('#choices'))
-                await pilot.press('enter', 'enter')
-                await pilot.pause()
-                self.assertTrue(self.store.state['answers']['Q4']['confirmed'])
+            await pilot.pause()
+            self.assertEqual(app.qid, 'Q4')
+            self.assertIs(app.focused, app.query_one('#choices'))
+            await pilot.press('enter', 'enter')
+            await pilot.pause()
+            self.assertTrue(self.store.state['answers']['Q4']['confirmed'])
 
     async def test_choice_round_after_submit_accepts_enter_without_refocusing(self):
         test_grill_ui.answer_all(self.store)

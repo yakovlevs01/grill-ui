@@ -187,7 +187,7 @@ def add_round(args):
 
 
 class Store:
-    def __init__(self, session):
+    def __init__(self, session, notifier=None):
         self.path = Path(session).resolve()
         self.state = load_state(self.path)
         for doc in self.state['rounds']:
@@ -198,6 +198,9 @@ class Store:
         self.catalog = None
         self.catalog_ready = threading.Event()
         self.save_due = False
+        self.notifier = notifier
+        self.notify_state = None
+        self._notify_threads = []
         # Bumped on every change the TUI can see; starts from the clock so a restarted
         # server never repeats a version the TUI already holds.
         self.version = time.time_ns()
@@ -225,11 +228,12 @@ class Store:
         write(self.path / 'status.json', summary(self.state, self.path))
 
     def snapshot(self, since=None):
-        """The whole grill, or only a mark when the TUI already holds this version."""
+        """The whole grill, or only a mark when the client already holds this version."""
         with self.lock:
             if since == str(self.version):
                 return {'unchanged': True, 'version': since}
-            return {**copy.deepcopy(self.state), 'numbers': numbers(self.state), 'version': str(self.version)}
+            return {**copy.deepcopy(self.state), 'numbers': numbers(self.state),
+                    'notify': copy.deepcopy(self.notify_state), 'version': str(self.version)}
 
     def locate(self, qid):
         return next((doc, q) for doc in self.state['rounds'] for q in doc['questions'] if q['id'] == qid)
@@ -260,6 +264,7 @@ class Store:
             require(not {q['id'] for q in doc['questions']} & set(self.state['answers']),
                     'Question IDs must be unique across the grill; ask a revisited question under a new ID')
             append_round(self.state, doc)
+            self.notify_state = None
             self.save()
 
     def answer(self, qid, value):
@@ -309,8 +314,47 @@ class Store:
             if current:
                 self.state['submitted_rounds'].append(current['id'])
             self.state['reopen'] = {}
+            payload = {**result, 'file': str(path)}
+            self.notify_state = self._start_notify(payload)
             self.save()
-            return {**result, 'file': str(path)}
+            return {**payload, 'notify': copy.deepcopy(self.notify_state)}
+
+    def _start_notify(self, payload):
+        import grill_notify
+        configured = self.notifier is not None or grill_notify.has_target(self.path)
+        if not configured:
+            return {'file': payload['file'], 'round_id': payload['round_id'],
+                    'status': 'none', 'error': None, 'message': grill_notify.SUBMITTED}
+        state = {'file': payload['file'], 'round_id': payload['round_id'],
+                 'status': 'pending', 'error': None, 'message': grill_notify.PENDING_NOTICE}
+        thread = threading.Thread(target=self._run_notify, args=(payload,), daemon=True)
+        self._notify_threads = [t for t in self._notify_threads if t.is_alive()]
+        self._notify_threads.append(thread)
+        thread.start()
+        return state
+
+    def _run_notify(self, payload):
+        import grill_notify
+        fn = self.notifier or grill_notify.deliver
+        try:
+            sent = fn(self.path, payload)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            update = {'status': 'failed', 'error': str(exc),
+                      'message': f'Не удалось написать агенту: {exc}. ' + grill_notify.SUBMITTED}
+        else:
+            if sent is False:
+                update = {'status': 'none', 'error': None, 'message': grill_notify.SUBMITTED}
+            else:
+                update = {'status': 'sent', 'error': None,
+                          'message': grill_notify.AGENT_NOTIFIED.format(path=payload['file'])}
+        with self.lock:
+            if self.notify_state and self.notify_state.get('file') == payload['file']:
+                self.notify_state.update(update)
+                self.touch()
+
+    def wait_notify(self, timeout=5):
+        for thread in list(self._notify_threads):
+            thread.join(timeout)
 
     def reopen(self, qid, reason):
         """Owner asks to revisit a sent answer; `reason=None` withdraws the request before it is sent."""

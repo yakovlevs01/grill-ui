@@ -587,24 +587,35 @@ def agent_pane(session):
 
 
 
-def submit_notice(session):
+def submit_notice(session, result=None):
     # Only the newest result file: the agent reads what changed, and the owner can open it too.
+    if result and result.get('file'):
+        path = result['file']
+        notice = SUBMIT_NOTICE if result.get('round_id') else REOPEN_NOTICE
+        return f'{notice}. Файл: {path}'
     path = read(Path(session) / 'status.json')['result_file']
     # A reopen-only submit carries no round; say so, or the agent looks for answers.
     notice = SUBMIT_NOTICE if read(path)['round_id'] else REOPEN_NOTICE
     return f'{notice}. Файл: {path}'
 
 
-def notify_agent(session):
+def notify_agent(session, result=None, target=None):
     """Type the submit notice into the agent's input, after any text already there."""
-    owner = read(Path(session) / 'herdr.json')
+    session = Path(session)
+    owner = target if target is not None else read(session / 'herdr.json')
+    notice = submit_notice(session, result)
     if is_hc(owner):
         _, env = hc_agent(owner)
         # hc pastes after what the person typed, waits for a typing pause, then presses Enter.
-        hc(['send', owner['parent_terminal'], submit_notice(session)], env)
+        hc(['send', owner['parent_terminal'], notice], env)
         return
-    pane, env = agent_pane(session)
-    herdr(['pane', 'send-text', pane['pane_id'], submit_notice(session)], env)
+    if target is not None and not (session / 'herdr.json').exists():
+        env = owner_env(owner, session)
+        pane = herdr(['pane', 'get', owner['parent_pane']], env)['pane']
+        require(pane['terminal_id'] == owner['parent_terminal'], 'Original agent terminal is gone')
+    else:
+        pane, env = agent_pane(session)
+    herdr(['pane', 'send-text', pane['pane_id'], notice], env)
     # A separate Enter keeps agent TUIs from folding it into the text as a pasted newline.
     time.sleep(.2)
     herdr(['pane', 'send-keys', pane['pane_id'], 'enter'], env)

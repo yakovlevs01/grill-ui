@@ -5,7 +5,6 @@ import asyncio
 import copy
 import fcntl
 import json
-import subprocess
 import time
 from pathlib import Path
 from rich.console import Group
@@ -515,6 +514,7 @@ class GrillApp(App):
         self.bar_role = None
         self.pending_file = self.session / 'tui-pending.json'
         self.submit_notice = None
+        self.notified_file = None
         self.catalog = {'ready': False, 'harnesses': {}}
         self.catalog_checked = time.monotonic()
 
@@ -651,16 +651,17 @@ class GrillApp(App):
         except (OSError, ValueError) as exc:
             self.status(f'Не удалось открыть раунд: {exc}. Закройте и повторите open.', error=True)
 
-    async def notify_agent(self, path):
-        """Wake the agent in its own pane; without Herdr the owner does it by hand."""
-        if not (self.session / 'herdr.json').exists():
-            return SUBMITTED
-        try:
-            from grill_herdr import notify_agent
-            await asyncio.to_thread(notify_agent, self.session)
-            return AGENT_NOTIFIED.format(path=path)
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            return f'Не удалось написать агенту: {exc}. ' + SUBMITTED
+    def apply_notify(self, notify):
+        """Show server-side agent delivery state once it settles for a submission."""
+        if not notify or open_round(self.state):
+            return
+        self.submit_notice = notify.get('message')
+        status = notify.get('status')
+        path = notify.get('file')
+        if status in ('sent', 'failed', 'none') and path and path != self.notified_file:
+            self.notified_file = path
+            self.notify(self.submit_notice, timeout=30,
+                        title='Ответы отправлены' if notify.get('round_id') else 'Пересмотр отправлен')
 
     def checkpoint(self):
         # Preserve edits even if the server becomes unreachable before autosave.
@@ -948,17 +949,21 @@ class GrillApp(App):
         for qid, answer in latest['answers'].items():
             if qid not in self.dirty:
                 self.state['answers'][qid] = answer
-        for key in ('rounds', 'submitted_rounds', 'submissions', 'reopen', 'numbers', 'finished', 'runtime', 'version'):
-            self.state[key] = latest[key]
+        for key in ('rounds', 'submitted_rounds', 'submissions', 'reopen', 'numbers', 'finished', 'runtime', 'notify', 'version'):
+            if key in latest:
+                self.state[key] = latest[key]
         if added:
             # The agent added the next round to this tab: go to its first question.
             self.submit_notice = None
+            self.notified_file = None
             self.unfolded = {len(self.state['rounds'])}
             self.start_view()
             self.show_heading()
             self.show_question(self.qid)
             self.focus_answer()
             self.notify(self.state['rounds'][-1]['title'], title=f"Раунд {len(self.state['rounds'])}", timeout=10)
+        else:
+            self.apply_notify(latest.get('notify'))
 
     async def tick(self):
         if not self.state:
@@ -1154,18 +1159,15 @@ class GrillApp(App):
             elif ident == 'submit':
                 await self.flush()
                 result = await self.api('/api/submit', {})
-                # Render the waiting state before waking the agent. A fast next round may
-                # arrive while hc send is still waiting for its delivery acknowledgement.
+                # Render the waiting state immediately; the server wakes the agent asynchronously
+                # and reports delivery status via /api/state.
                 self.qid = None
+                self.apply_notify(result.get('notify'))
                 await self.tick()
                 self.load_question()
                 self.apply_layout()
                 if self.qid is None:
                     self.query_one('#question-list', QuestionList).focus()
-                self.submit_notice = await self.notify_agent(result['file'])
-                self.status(self.submit_notice)
-                self.notify(self.submit_notice, timeout=30,
-                            title='Ответы отправлены' if result['round_id'] else 'Пересмотр отправлен')
             elif ident == 'reopen':
                 self.reopen_editing = True
                 self.refresh_controls()
